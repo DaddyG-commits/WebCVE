@@ -5,14 +5,14 @@ import sys
 from dataclasses import dataclass, field
 from typing import Optional
 
-# ---------- Cyberpunk ASCII banner ----------
+# ---------- Cyberpunk ASCII banner (ASCII-safe so it renders on any terminal) ----------
 BANNER = r"""
- ██╗    ██╗███████╗██████╗  ██████╗██╗   ██╗███████╗
- ██║    ██║██╔════╝██╔══██╗██╔════╝██║   ██║██╔════╝
- ██║ █╗ ██║█████╗  ██████╔╝██║     ██║   ██║█████╗
- ██║███╗██║██╔══╝  ██╔══██╗██║     ╚██╗ ██╔╝██╔══╝
- ╚███╔███╔╝███████╗██████╔╝╚██████╗ ╚████╔╝ ███████╗
-  ╚══╝╚══╝ ╚══════╝╚═════╝  ╚═════╝  ╚═══╝  ╚══════╝
+ __        __   _     ____ __     __
+ \ \      / /__| |__ / ___|\ \   / /__  ___
+  \ \ /\ / / _ \ '_ \ |     \ \ / / _ \/ __|
+   \ V  V /  __/ |_) | |___   \ V /  __/\__ \
+    \_/\_/ \___|_.__/\____|   \_/ \___||___/
+
         >> offensive web exploitation engine <<
         >> v1.0.0  |  MIT  |  authorized use only <<
 """
@@ -77,6 +77,19 @@ class EngineConfig:
     screenshot_timeout_ms: int = 15000
     vnc_port:         int = 5900
     bridge_port:      int = 6080
+
+    @classmethod
+    def from_env(cls) -> "EngineConfig":
+        """[FIX] was missing — CONFIG = EngineConfig.from_env() at bottom required it."""
+        return cls(
+            timeout=int(os.getenv("WEBCVE_TIMEOUT", cls.timeout)),
+            telegram=TelegramConfig.from_env(),
+            miner=MinerConfig.from_env(),
+            screenshot_timeout_ms=int(os.getenv("WEBCVE_SCREENSHOT_TIMEOUT_MS",
+                                                cls.screenshot_timeout_ms)),
+            vnc_port=int(os.getenv("WEBCVE_VNC_PORT", cls.vnc_port)),
+            bridge_port=int(os.getenv("WEBCVE_BRIDGE_PORT", cls.bridge_port)),
+        )
 
     def validate(self) -> list:
         """Return a list of human-readable warnings (empty == all good)."""
