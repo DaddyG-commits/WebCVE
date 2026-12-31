@@ -1,0 +1,3 @@
+# WebCVE - runtime dependencies
+# stdlib is used for almost everything; only paramiko is external
+paramiko>=3.4.0
