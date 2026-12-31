@@ -30,8 +30,7 @@ from urllib.parse import urlparse, urljoin, urlencode
 from datetime import datetime
 from enum import Enum
 from xmlrpc.server import SimpleXMLRPCServer
-from xmlrpc.client import Fault as MarshalRpcError, ServerProxy, TransportError
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from xmlrpc.client import Fault as MarshalRpcError, ServerProxy, ProtocolError as TransportError
 from socket import gaierror as sock_gaierror, timeout as sock_gaitimeout
 from urllib.error import HTTPError, URLError
 import logging
