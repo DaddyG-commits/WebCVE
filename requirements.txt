@@ -4,3 +4,4 @@ paramiko>=3.4.0
 playwright>=1.45.0
 pyrdp>=1.1.0        #  RDP MITM interceptor (--rdp-mitm)
 aardwolf>=0.3.0     #  RDP session control (--rdp-control)
+rich>=13.7.0        # live terminal streaming dashboard
