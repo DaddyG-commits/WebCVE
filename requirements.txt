@@ -2,6 +2,7 @@
 # stdlib is used for almost everything; only paramiko is external
 paramiko>=3.4.0
 playwright>=1.45.0
-pyrdp>=1.1.0        #  RDP MITM interceptor (--rdp-mitm)
-aardwolf>=0.3.0     #  RDP session control (--rdp-control)
+aardwolf>=0.3.0
+# pyrdp MITM is NOT on PyPI — install from GoSecure's repo:
+# pip install git+https://github.com/GoSecure/pyrdp.gitaardwolf>=0.3.0     #  RDP session control (--rdp-control)
 rich>=13.7.0        # live terminal streaming dashboard
