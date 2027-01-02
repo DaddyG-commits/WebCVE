@@ -71,7 +71,6 @@ def print_banner(stream=None, color: Optional[bool] = None):
     print("", file=stream)
     for idx, line in enumerate(_BANNER_LINES):
         if use_color:
-            # Simple horizontal gradient across the 6 rows
             c = _GRADIENT[(idx * 3) % len(_GRADIENT)]
             print(f"{c}{_BOLD}{line}{_RESET}", file=stream)
         else:
